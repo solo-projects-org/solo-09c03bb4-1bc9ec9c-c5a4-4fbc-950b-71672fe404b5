@@ -444,15 +444,24 @@ def parse_json_bytes(raw: bytes | str) -> dict:
     return parse_batch(obj)
 
 
-def parse_batch(obj: dict) -> dict:
-    """把原始 JSON 对象归一化为内部批次结构。"""
-    # 允许把整包数据放在 data / batch / payload 信封里。
+def extract_batch_obj(obj: dict) -> dict:
+    """剥离 ``data`` / ``batch`` / ``payload`` 等信封，返回真正的批次顶层对象。
+
+    解析与材料引用核对（``app.reference_audit``）共用同一套信封规则，
+    保证“按留存原 JSON 核对”时看到的材料表/用量与上传解析时一致。
+    """
     envelope = _pick(obj, ("data", "batch", "payload", "dataset", "数据", "批次数据"),
                      default=None)
     if isinstance(envelope, dict) and any(
             _pick(envelope, k, default=None) is not None
             for k in (_TOP_MATERIALS + _TOP_RECIPES + _TOP_REFERENCES)):
-        obj = envelope
+        return envelope
+    return obj
+
+
+def parse_batch(obj: dict) -> dict:
+    """把原始 JSON 对象归一化为内部批次结构。"""
+    obj = extract_batch_obj(obj)
 
     name = str(_pick(obj, _TOP_NAME, default="") or "").strip() or "未命名核算批次"
     client_batch_no = _pick(obj, _TOP_BATCH_NO, default=None)

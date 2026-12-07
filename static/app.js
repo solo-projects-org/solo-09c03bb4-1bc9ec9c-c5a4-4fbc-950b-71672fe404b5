@@ -2,9 +2,11 @@
 "use strict";
 
 const state = {
-  active: null,          // /api/active 返回的 batch（含 data）
+  active: null,          // /api/active 返回的 batch（含 data 与 audit）
+  audit: null,           // 该批次基于留存原 JSON 的材料引用核对结论
   selected: new Set(),   // 勾选的配方下标
-  results: null,         // /api/analyze 响应
+  results: null,         // /api/analyze 正常响应（含 results）
+  block: null,           // /api/analyze 的阻断响应（歧义/整批停算）
   expanded: new Set(),   // 已展开明细的结果序号（results.results 的下标）
   analyzeSeq: 0,
 };
@@ -78,6 +80,7 @@ async function apiFetch(url, options = {}) {
     const err = new Error((body && body.error && body.error.message) || `请求失败（HTTP ${res.status}）`);
     err.code = body && body.error ? body.error.code : null;
     err.details = body && body.error ? body.error.details : [];
+    err.audit = body && body.error ? body.error.audit : null;
     err.status = res.status;
     throw err;
   }
@@ -115,6 +118,18 @@ function renderBatch() {
   updateSelectionCount();
 }
 
+function auditHolderAt(i) {
+  const a = state.audit;
+  if (!a || !Array.isArray(a.recipes)) return null;
+  return a.recipes.find(h => h.index === i) || null;
+}
+
+function duplicateGroupForCol(k) {
+  const a = state.audit;
+  if (!a || !Array.isArray(a.duplicate_name_groups)) return null;
+  return a.duplicate_name_groups.find(g => (g.material_indexes || []).includes(k)) || null;
+}
+
 function renderRecipeTable() {
   const d = state.active.data;
   const thead = $("#recipeTable thead");
@@ -123,22 +138,50 @@ function renderRecipeTable() {
   thead.innerHTML = `<tr>
       <th class="col-check"><input type="checkbox" id="chkAll" title="全选/清空"></th>
       <th class="recipe-cell">配方（每立方米用料）</th>
-      ${d.materials.map(m => `
-        <th>
-          <span class="mat-name" title="${esc(m.name)}">${esc(m.name)}</span>
+      ${d.materials.map((m, k) => {
+        const dup = duplicateGroupForCol(k);
+        const dupFlag = dup
+          ? `<span class="mat-dup-flag" title="与 ${dup.candidate_ids.filter(id => id !== m.id).join("、")} 同名「${esc(m.name)}」；按名称引用时有歧义，候选编号：${esc(dup.candidate_ids.join("、"))}">⚠ 同名</span>`
+          : "";
+        return `<th class="${dup ? "mat-dup" : ""}">
+          <span class="mat-name" title="${esc(m.name)}${dup ? "（同名材料组，引用需用编号）" : ""}">${esc(m.name)}${dupFlag}</span>
           <span class="mat-range">${esc(m.id)} · [${fmtFactor(m.lo)}, ${fmtFactor(m.hi)}]</span>
-        </th>`).join("")}
+        </th>`;
+      }).join("")}
     </tr>`;
 
   tbody.innerHTML = d.recipes.map((r, i) => {
     const checked = state.selected.has(i);
-    return `<tr data-idx="${i}" class="${checked ? "checked" : ""}">
+    const ah = auditHolderAt(i);
+    const amb = ah && ah.status === "ambiguous";
+    const bad = ah && ah.status !== "ok";
+    const candCols = new Set();
+    const assignedCols = new Set();
+    const refDescs = [];
+    (ah ? ah.findings || [] : []).forEach(f => {
+      (f.candidate_indexes || []).forEach(c => candCols.add(c));
+      if (f.assigned_index != null) assignedCols.add(f.assigned_index);
+      refDescs.push(`原引用「${f.reference}」→ 候选 ${(f.candidate_ids || []).join(" / ") || "无"}`);
+    });
+    const rowCls = [checked ? "checked" : "", amb ? "row-ambiguous" : "", bad ? "row-invalid" : ""].join(" ").trim();
+    const ambBadge = bad
+      ? `<span class="amb-tag ${amb ? "amb" : "invalid"}" title="${esc(refDescs.join("；") || "引用无法核对")}">⚠ ${amb ? "材料引用歧义" : "引用待核对"}</span>`
+      : "";
+    return `<tr data-idx="${i}" class="${rowCls}">
       <td class="col-check"><input type="checkbox" class="row-chk" data-idx="${i}" ${checked ? "checked" : ""} aria-label="勾选 ${esc(r.name)}"></td>
       <td class="recipe-cell">
         <span class="r-name">${esc(r.name)}</span>
         <span class="r-id">${esc(r.id)} · #${i + 1}</span>
+        ${ambBadge}
       </td>
-      ${r.usage.map((u, k) => `<td class="${u === 0 ? "cell-zero" : ""}" title="${esc(d.materials[k].name)}：${fmtSmart(u)}">${Number.isInteger(u) ? u.toLocaleString("zh-CN") : fmtNum(u, 4)}</td>`).join("")}
+      ${r.usage.map((u, k) => {
+        const cls = [u === 0 ? "cell-zero" : "", candCols.has(k) ? "cell-amb-cand" : "",
+                     assignedCols.has(k) ? "cell-assigned" : ""].join(" ").trim();
+        let title = `${d.materials[k].name}（${d.materials[k].id}）：${fmtSmart(u)}`;
+        if (assignedCols.has(k)) title += "；⚠ 该歧义名称引用被旧解析静默记到本候选列";
+        else if (candCols.has(k)) title += "；⚠ 同名候选列之一";
+        return `<td class="${cls}" title="${esc(title)}">${Number.isInteger(u) ? u.toLocaleString("zh-CN") : fmtNum(u, 4)}</td>`;
+      }).join("")}
     </tr>`;
   }).join("");
 
@@ -164,14 +207,161 @@ function selectedSorted() {
 
 function applyActive(batch, { selectAll = false } = {}) {
   state.active = batch;
+  state.audit = (batch && batch.audit) || null;
   state.selected = new Set();
   state.results = null;
+  state.block = null;
   state.expanded = new Set();
   if (selectAll && batch) {
     batch.data.recipes.forEach((_, i) => state.selected.add(i));
   }
+  clearRejectAudit();
   renderBatch();
+  renderAudit();
+  clearBlockPanel();
   renderResultsPlaceholder();
+}
+
+/* ---------------- 材料引用核对面板 ---------------- */
+
+const BASIS_LABELS = {
+  exact_id: "精确编号命中",
+  exact_name: "精确名称唯一匹配",
+  duplicate_name: "精确名称重名 · 歧义",
+  normalized_id: "编号归一化唯一匹配",
+  normalized_name: "名称归一化唯一匹配",
+  non_unique_compat: "兼容写法多匹配 · 歧义",
+  none: "未匹配",
+  missing_ref: "缺少引用",
+  array_position: "数组按表顺序",
+};
+
+function basisLabel(basis, code) {
+  if (code === "duplicate_name") return BASIS_LABELS.duplicate_name;
+  if (code === "non_unique_compat") return BASIS_LABELS.non_unique_compat;
+  return BASIS_LABELS[basis] || (code || "—");
+}
+
+function formLabel(form) {
+  return ({ array: "顺序数组", mapping: "材料映射", detail_rows: "明细数组",
+            missing: "缺用量", unknown: "无法识别" })[form] || form || "—";
+}
+
+function candidateChips(f) {
+  if (!f || !f.candidates || !f.candidates.length) {
+    return '<span class="factor-range">无候选</span>';
+  }
+  return f.candidates.map(c =>
+    `<span class="cand-chip" title="材料表第 ${c.index + 1} 列${esc(c.name ? " · " + c.name : "")}">` +
+    `<code>${esc(c.id)}</code><span class="cand-col">第${c.index + 1}列</span></span>`).join("");
+}
+
+function findingTable(findings) {
+  if (!findings || !findings.length) return "";
+  const mats = state.active ? state.active.data.materials : [];
+  return `<table class="audit-finding-table">
+    <thead><tr><th>原引用（原文写法）</th><th>识别依据</th><th>候选编号</th><th>旧解析静默落点</th></tr></thead>
+    <tbody>${findings.map(f => {
+      const assigned = (f.assigned_index != null && mats[f.assigned_index])
+        ? `第 ${f.assigned_index + 1} 列 · ${esc(mats[f.assigned_index].id)}`
+        : "—";
+      return `<tr class="finding-${esc(f.code)}">
+        <td class="mono-ref">${esc(f.reference == null ? "—" : f.reference)}</td>
+        <td>${esc(basisLabel(f.basis, f.code))}</td>
+        <td><div class="cand-list">${candidateChips(f)}</div></td>
+        <td class="assigned-cell">${assigned}</td>
+      </tr>`;
+    }).join("")}</tbody>
+  </table>`;
+}
+
+function holderBlock(h, kindLabel) {
+  const amb = h.status === "ambiguous";
+  return `<div class="audit-holder ${amb ? "holder-amb" : "holder-invalid"}">
+    <div class="holder-head">
+      <span class="holder-kind">${kindLabel}</span>
+      <span class="holder-title"><b>#${h.index + 1}</b> ${esc(h.name || "未命名")}</span>
+      <code class="holder-id">${esc(h.id || "—")}</code>
+      <span class="badge ${amb ? "badge-amb" : "badge-invalid"}">${amb ? "引用歧义" : "引用无法核对"}</span>
+      <span class="factor-range">用量写法：${esc(formLabel(h.usage_form))}</span>
+    </div>
+    ${findingTable(h.findings)}
+  </div>`;
+}
+
+function auditBodyHtml(a) {
+  if (!a) return `<div class="audit-empty">核对结论加载中…</div>`;
+  if (!a.raw_available) {
+    return `<div class="audit-banner halt">
+      <div class="audit-banner-title">⛔ 旧批缺少留存的原始 JSON · 整批停算</div>
+      <p>该批次入库时未保存原文（<code>raw_json</code> 为空），无法用原 JSON 复核材料引用。
+      按规则“旧批缺原文，整批停算”：本批不输出差额与复算 JSON。
+      可上传修正后的新报换批（新报有歧义会被退回并继续沿用当前生效批）。</p>
+    </div>`;
+  }
+  let html = "";
+  if (a.parse_error) {
+    html += `<div class="audit-banner halt"><div class="audit-banner-title">⛔ 留存原文无法解析</div><p>${esc(a.parse_error)}</p></div>`;
+  }
+  if (a.duplicate_name_groups && a.duplicate_name_groups.length) {
+    html += `<div class="audit-group">
+      <h4>同名材料组（名称相同、编号不同 —— 名称引用无法唯一指向）</h4>
+      <div class="dup-groups">${a.duplicate_name_groups.map(g => `
+        <div class="dup-group">
+          <span class="dup-name">材料名「${esc(g.name)}」</span>
+          <span class="dup-arrow">候选 →</span>
+          <span class="cand-list">${candidateChips({ candidates: g.candidates })}</span>
+        </div>`).join("")}
+      </div></div>`;
+  }
+  const probRecipes = (a.recipes || []).filter(h => h.status !== "ok");
+  const probRefs = (a.references || []).filter(h => h.status !== "ok");
+  if (probRecipes.length) {
+    html += `<div class="audit-group">
+      <h4>有歧义的合格配方（在上方取消勾选后，即可继续比较同批其余配方）</h4>
+      ${probRecipes.map(h => holderBlock(h, "合格配方")).join("")}
+    </div>`;
+  }
+  if (probRefs.length) {
+    html += `<div class="audit-group">
+      <h4>有歧义的参考配方（参考约束整批共用因子 → 任一条歧义即整批停算）</h4>
+      ${probRefs.map(h => holderBlock(h, "参考配方")).join("")}
+    </div>`;
+  }
+  if (!probRecipes.length && !probRefs.length && !a.parse_error) {
+    html += `<div class="audit-ok">✓ 已用留存原 JSON 逐引用核对：用量数组按材料表顺序识别；
+      精确编号优先；名称及其它兼容写法均唯一匹配，未发现歧义。</div>`;
+  }
+  return html;
+}
+
+function renderAudit() {
+  const box = $("#auditPanel");
+  const chips = $("#auditChips");
+  const a = state.audit;
+  if (!box) return;
+  if (!a) { box.innerHTML = `<div class="audit-empty">核对结论加载中…</div>`; chips.innerHTML = ""; return; }
+  const nAmbR = (a.recipe_ambiguity_indexes || []).length;
+  const nProbR = (a.recipe_problem_indexes || []).length;
+  const nAmbRef = (a.reference_ambiguity_indexes || []).length;
+  chips.innerHTML =
+    `<span class="chip ${a.raw_available ? "" : "chip-danger"}">${a.raw_available ? "留存原 JSON ✓" : "原文缺失 ✗"}</span>` +
+    `<span class="chip ${(a.duplicate_name_groups || []).length ? "chip-danger" : "neutral"}">同名材料组 ${(a.duplicate_name_groups || []).length}</span>` +
+    `<span class="chip ${nProbR ? "chip-danger" : "neutral"}">歧义/问题配方 ${nProbR || nAmbR}</span>` +
+    `<span class="chip ${nAmbRef || a.halted ? "chip-danger" : "neutral"}">歧义参考 ${nAmbRef}</span>`;
+  box.innerHTML = auditBodyHtml(a);
+}
+
+function renderRejectAudit(audit) {
+  const panel = $("#rejectAuditPanel");
+  if (!panel || !audit) { if (panel) panel.hidden = true; return; }
+  panel.hidden = false;
+  panel.innerHTML = `<div class="reject-audit-head">被退回新报的材料引用核对（未入库、未换批）</div>` + auditBodyHtml(audit);
+}
+
+function clearRejectAudit() {
+  const panel = $("#rejectAuditPanel");
+  if (panel) { panel.hidden = true; panel.innerHTML = ""; }
 }
 
 /* ---------------- 求解与结果渲染 ---------------- */
@@ -205,6 +395,8 @@ async function runAnalysis() {
 
   if (sel.length === 0) {
     state.results = null;
+    state.block = null;
+    clearBlockPanel();
     renderResultsPlaceholder();
     return;
   }
@@ -220,7 +412,6 @@ async function runAnalysis() {
       body: JSON.stringify({ selected: sel }),
     });
     if (seq !== state.analyzeSeq) return; // 已有更新的请求
-    state.results = data;
     $("#resultBatch").textContent = `生效批次 ${data.batch_no}`;
     // 若服务端生效批次与页面不一致（例如他处完成了整批换报），以服务端为准：
     // 重新拉取批次并全选计算（refreshActive 会自行触发一次分析）。
@@ -229,12 +420,84 @@ async function runAnalysis() {
       await refreshActive({ selectAll: true });
       return;
     }
+    if (data.audit) state.audit = data.audit;
+    if (data.blocked) {
+      renderBlocked(data);
+      return;
+    }
+    clearBlockPanel();
+    state.results = data;
     renderResults();
   } catch (err) {
     if (seq !== state.analyzeSeq) return;
     status.innerHTML = `<span style="color:var(--danger)">计算失败：${esc(err.message)}</span>` +
       (err.details && err.details.length ? `<ul>${err.details.map(d => `<li>${esc(d)}</li>`).join("")}</ul>` : "");
   }
+}
+
+/* ---------------- 歧义阻断面板 ---------------- */
+
+function clearBlockPanel() {
+  const panel = $("#blockPanel");
+  if (panel) { panel.hidden = true; panel.innerHTML = ""; panel.className = "block-panel"; }
+  state.block = null;
+}
+
+function renderBlocked(data) {
+  state.block = data;
+  state.results = null;
+  const panel = $("#blockPanel");
+  const status = $("#resultsStatus");
+  const table = $("#resultTable");
+  table.hidden = true;
+  $("#resultTbody").innerHTML = "";
+  $("#btnExport").disabled = true;
+  const b = data.block || {};
+
+  if (data.status === "batch_halted") {
+    panel.className = "block-panel halt";
+    panel.hidden = false;
+    const refs = b.reference_holders || [];
+    panel.innerHTML = `
+      <div class="block-title">⛔ 整批停算 · ${esc(b.code || "batch_halted")}</div>
+      <p class="block-msg">${esc(b.message || "")}</p>
+      ${refs.length ? refs.map(h => holderBlock(h, "参考配方")).join("") : ""}
+      <div class="block-actions">
+        <button class="btn btn-primary btn-small" id="btnHaltUpload">⬆ 上传修正后的新报换批</button>
+        <span class="hint-inline">新报若仍有引用歧义会被退回，并继续沿用当前生效批次 <code>${esc(data.batch_no)}</code>；核对结论只对本批有效。</span>
+      </div>`;
+    const btn = $("#btnHaltUpload");
+    if (btn) btn.addEventListener("click", () => $("#fileInput").click());
+    status.innerHTML = `<span style="color:var(--danger)">批次 <b>${esc(data.batch_no)}</b> 因材料引用核对未通过而整批停算：本次未求解，不提供差额与复算 JSON。</span>`;
+    return;
+  }
+
+  // selection_ambiguous：勾选中仍有歧义配方。
+  const n = (b.recipe_indexes || []).length;
+  panel.className = "block-panel ambiguity";
+  panel.hidden = false;
+  panel.innerHTML = `
+    <div class="block-title">⚠ 当前勾选中仍有 ${n} 套歧义配方 · 本次不给差额和复算 JSON</div>
+    <p class="block-msg">${esc(b.message || "")}</p>
+    ${(b.recipes || []).map(h => holderBlock(h, "合格配方")).join("")}
+    <div class="block-actions">
+      <button class="btn btn-primary btn-small" id="btnUncheckAmbiguous">一键取消勾选这 ${n} 套歧义配方</button>
+      <span class="hint-inline">也可在上方配方表手动取消勾选（或直接点行）；取消后自动恢复同批其余配方的核算，同批反复勾选无需重读原文。</span>
+    </div>`;
+    const btn = $("#btnUncheckAmbiguous");
+    if (btn) btn.addEventListener("click", uncheckAmbiguousSelected);
+    status.innerHTML = `<span style="color:var(--warn)">批次 <b>${esc(data.batch_no)}</b> · 勾选集合含材料引用歧义，已阻断本次计算；取消歧义配方后自动恢复。</span>`;
+}
+
+function uncheckAmbiguousSelected() {
+  const idxs = ((state.block && state.block.block && state.block.block.recipe_indexes) || []).slice();
+  if (!idxs.length) return;
+  idxs.forEach(i => state.selected.delete(i));
+  renderRecipeTable();
+  updateSelectionCount();
+  syncChkAll();
+  scheduleAnalyze(60);
+  toast(`已取消勾选 ${idxs.length} 套歧义配方，正在恢复其余配方核算…`, "success");
 }
 
 function renderResults() {
@@ -465,6 +728,7 @@ async function uploadFile(file) {
     toast(`已切换到批次 ${body.batch.batch_no}`, "success");
   } catch (err) {
     showAlert("error", `上传被拒绝，原生效批次 ${state.active ? state.active.batch_no : "—"} 继续使用：${err.message}`, err.details);
+    renderRejectAudit(err.audit);
     toast("上传失败，沿用原批次", "error");
   } finally {
     $("#fileInput").value = "";
@@ -500,6 +764,28 @@ async function uploadPasted() {
     runAnalysis();
   } catch (err) {
     showAlert("error", `JSON 被拒绝，原生效批次 ${state.active ? state.active.batch_no : "—"} 继续使用：${err.message}`, err.details);
+    renderRejectAudit(err.audit);
+  }
+}
+
+async function loadLegacyDemo(kind) {
+  clearAlert();
+  clearRejectAudit();
+  const url = kind === "noraw" ? "/api/load-legacy-missing-raw" : "/api/load-legacy-ambiguous";
+  const label = kind === "noraw" ? "旧批缺原文停算演示" : "旧批同名歧义演示";
+  toast(`正在载入${label}…`);
+  try {
+    const body = await apiFetch(url, { method: "POST" });
+    applyActive(body.active, { selectAll: true });
+    if (kind === "noraw") {
+      showAlert("error", `已载入旧批 ${body.active.batch_no}：该批未留存原始 JSON，无法核对材料引用，按规则整批停算（可上传修正新报换批）。`);
+    } else {
+      showAlert("warn", `已载入旧批 ${body.active.batch_no}：两种材料同名「水泥」，LEG-R1/LEG-R2 按名称/明细引用有歧义。当前全选被阻断且不出差额；取消勾选这两套后即可恢复其余 4 套配方核算。`);
+    }
+    runAnalysis();
+    toast(`已切换到演示批次 ${body.active.batch_no}`, "success");
+  } catch (err) {
+    showAlert("error", `${label}载入失败：${err.message}`, err.details);
   }
 }
 
@@ -540,6 +826,8 @@ function bindEvents() {
   dz.addEventListener("drop", e => { const f = e.dataTransfer.files && e.dataTransfer.files[0]; if (f) uploadFile(f); });
 
   $("#btnLoadSample").addEventListener("click", loadSample);
+  $("#btnLoadLegacyAmb").addEventListener("click", () => loadLegacyDemo("amb"));
+  $("#btnLoadLegacyNoRaw").addEventListener("click", () => loadLegacyDemo("noraw"));
   $("#btnPasteUpload").addEventListener("click", uploadPasted);
   $("#btnFillSample").addEventListener("click", async () => {
     try {

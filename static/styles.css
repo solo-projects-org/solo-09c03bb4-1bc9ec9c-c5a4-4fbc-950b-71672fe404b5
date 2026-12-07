@@ -316,4 +316,136 @@ table { border-collapse: collapse; width: 100%; font-size: 13px; }
   .container { padding: 0 12px; }
   .batch-badge { width: 100%; }
   .toolbar-hint { width: 100%; margin-left: 0; }
+  .detail-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------------- 材料引用核对 / 歧义阻断 ---------------- */
+
+.toolbar-divider {
+  width: 1px; align-self: stretch; min-height: 26px;
+  background: var(--line); margin: 2px 2px;
+}
+.demo-btn { border-style: dashed; border-color: #d8b98a; color: var(--warn); background: #fffdf7; }
+.demo-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+.chip.chip-danger { background: var(--danger-soft); color: var(--danger); border: 1px solid #e6b3ae; }
+.chip.chip-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid #ecd9a0; }
+
+.audit-panel { display: flex; flex-direction: column; gap: 12px; }
+.audit-empty { color: var(--muted); font-size: 13px; padding: 6px 2px; }
+
+.audit-banner {
+  border-radius: 10px; padding: 12px 16px; font-size: 13.5px;
+  border: 1px solid transparent;
+}
+.audit-banner.halt { background: var(--danger-soft); border-color: #e6b3ae; color: #7d241e; }
+.audit-banner-title { font-weight: 800; font-size: 14.5px; margin-bottom: 4px; }
+.audit-banner p { margin: 4px 0 0; }
+.audit-banner code, .hint-inline code {
+  background: rgba(255, 255, 255, .65); border: 1px solid rgba(179, 55, 47, .25);
+  border-radius: 5px; padding: 0 5px; font-family: var(--mono); font-size: 12px;
+}
+
+.audit-ok {
+  background: var(--ok-soft); border: 1px solid #b7e2c6; color: var(--ok);
+  border-radius: 10px; padding: 10px 14px; font-size: 13.5px; font-weight: 600;
+}
+
+.audit-group h4 {
+  font-size: 13.5px; color: var(--brand-dark); margin: 0 0 8px;
+  padding-left: 9px; border-left: 3px solid var(--accent);
+}
+.dup-groups { display: flex; flex-direction: column; gap: 8px; }
+.dup-group {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: #fffaf2; border: 1px dashed #e3c48f; border-radius: 9px; padding: 8px 12px;
+  font-size: 13px;
+}
+.dup-name { font-weight: 800; color: var(--warn); }
+.dup-arrow { color: var(--muted); font-size: 12.5px; }
+
+.cand-list { display: inline-flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.cand-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: #fff; border: 1px solid #e6b3ae; color: var(--danger);
+  border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 700;
+}
+.cand-chip code { font-family: var(--mono); font-size: 12px; }
+.cand-chip .cand-col { color: var(--muted); font-weight: 500; font-size: 11px; }
+.cand-chip.big { padding: 4px 12px; }
+.cand-chip.big .cand-col { font-size: 11.5px; }
+
+.audit-holder {
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+  margin-bottom: 8px; background: #fcfdfd;
+}
+.audit-holder.holder-amb { border-color: #eccf9b; background: #fffdf7; }
+.audit-holder.holder-invalid { border-color: #e6b3ae; background: #fff8f7; }
+.holder-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.holder-kind {
+  font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #fff;
+  background: var(--accent); border-radius: 5px; padding: 1px 7px;
+}
+.holder-invalid .holder-kind { background: var(--danger); }
+.holder-title { font-size: 13.5px; color: var(--ink); }
+.holder-id { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.badge.badge-amb { background: var(--warn-soft); color: var(--warn); border: 1px solid #ecd9a0; }
+.badge.badge-invalid { background: var(--danger-soft); color: var(--danger); border: 1px solid #e6b3ae; }
+
+.audit-finding-table { width: 100%; font-size: 12.5px; border-collapse: collapse; }
+.audit-finding-table th {
+  text-align: left; background: #f0f6f3; color: var(--brand-dark);
+  padding: 6px 9px; border-bottom: 1px solid var(--line); font-size: 12px;
+}
+.audit-finding-table td { padding: 7px 9px; border-bottom: 1px solid #edf2f0; vertical-align: top; }
+.audit-finding-table .mono-ref {
+  font-family: var(--mono); font-weight: 700; color: var(--danger);
+  white-space: normal; word-break: break-all; min-width: 90px;
+}
+.audit-finding-table .assigned-cell { font-size: 12px; color: var(--ink-soft); white-space: nowrap; }
+tr.finding-duplicate_name td, tr.finding-non_unique_compat td { background: rgba(255, 244, 214, .35); }
+
+/* 配方矩阵中的同名列 / 歧义行标记 */
+.matrix-table thead th.mat-dup { background: #fdf0dd; }
+.mat-dup-flag {
+  display: inline-block; margin-left: 5px; font-size: 10.5px; font-weight: 800;
+  color: var(--warn); background: var(--warn-soft); border: 1px solid #ecd9a0;
+  border-radius: 5px; padding: 0 5px; vertical-align: 1px; cursor: help;
+}
+.matrix-table tbody tr.row-ambiguous { background: #fff8ec; }
+.matrix-table tbody tr.row-ambiguous:hover { background: #fdf1dd; }
+.matrix-table tbody tr.row-ambiguous.checked { background: #fdeed3; }
+.matrix-table tbody tr.row-invalid { background: #fdf3f2; }
+.amb-tag {
+  display: inline-block; margin-top: 3px; font-size: 11px; font-weight: 800;
+  border-radius: 5px; padding: 1px 7px; cursor: help;
+}
+.amb-tag.amb { color: var(--warn); background: var(--warn-soft); border: 1px solid #ecd9a0; }
+.amb-tag.invalid { color: var(--danger); background: var(--danger-soft); border: 1px solid #e6b3ae; }
+.matrix-table td.cell-amb-cand { background: #fff4d6; box-shadow: inset 0 0 0 1px #ecd9a0; }
+.matrix-table td.cell-assigned {
+  background: var(--danger-soft); box-shadow: inset 0 0 0 1.5px #d98b84;
+  font-weight: 800; color: var(--danger);
+}
+
+/* 结果区阻断面板 */
+.block-panel {
+  margin: 4px 0 12px; border-radius: 11px; padding: 14px 16px;
+  border: 1px solid transparent;
+}
+.block-panel.ambiguity { background: var(--warn-soft); border-color: #ecd9a0; }
+.block-panel.halt { background: var(--danger-soft); border-color: #e6b3ae; }
+.block-title { font-size: 15px; font-weight: 800; margin-bottom: 6px; color: var(--ink); }
+.block-panel.ambiguity .block-title { color: var(--warn); }
+.block-panel.halt .block-title { color: var(--danger); }
+.block-msg { margin: 0 0 10px; font-size: 13.5px; color: var(--ink-soft); }
+.block-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.hint-inline { font-size: 12.5px; color: var(--muted); }
+
+/* 上传被退回时的结构化核对 */
+.reject-audit {
+  margin-top: 12px; border: 1px solid #e6b3ae; border-radius: 10px;
+  background: #fffafa; padding: 12px 14px;
+}
+.reject-audit-head { font-weight: 800; color: var(--danger); font-size: 13.5px; margin-bottom: 10px; }
+.reject-audit .audit-banner { margin-bottom: 10px; }

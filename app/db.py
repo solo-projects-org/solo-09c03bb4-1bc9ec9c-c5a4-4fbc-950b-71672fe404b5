@@ -119,13 +119,19 @@ def batch_summary(row: sqlite3.Row) -> dict[str, Any]:
 
 def save_new_batch(data: dict, *, raw_text: str | None = None,
                   source: str = "upload", batch_no: str | None = None,
-                  db_path: Path | str | None = None) -> dict[str, Any]:
-    """插入新批次并原子切换生效指针。成功返回批次摘要；失败抛 sqlite3 异常。"""
+                  db_path: Path | str | None = None,
+                  activate: bool = True, batch_id: str | None = None) -> dict[str, Any]:
+    """插入新批次。
+
+    ``activate=True``（默认）时在同一事务里把生效指针切到新批次；
+    ``activate=False`` 时只归档（用于内置旧批演示数据等预置场景），
+    不改变当前生效批次。成功返回批次摘要；失败抛 sqlite3 异常。
+    """
     conn = connect(db_path)
     try:
         # 显式立即事务，保证“插入 + 切指针”原子。
         conn.execute("BEGIN IMMEDIATE")
-        bid = uuid.uuid4().hex
+        bid = batch_id or uuid.uuid4().hex
         bno = batch_no or generate_batch_no(conn)
         created = utc_now_iso()
         payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -138,17 +144,55 @@ def save_new_batch(data: dict, *, raw_text: str | None = None,
              raw_text, len(data["materials"]), len(data["recipes"]),
              len(data.get("references", [])), created),
         )
-        conn.execute(
-            """INSERT INTO active_pointer (id, batch_id) VALUES (1, ?)
-               ON CONFLICT(id) DO UPDATE SET batch_id = excluded.batch_id""",
-            (bid,),
-        )
+        if activate:
+            conn.execute(
+                """INSERT INTO active_pointer (id, batch_id) VALUES (1, ?)
+                   ON CONFLICT(id) DO UPDATE SET batch_id = excluded.batch_id""",
+                (bid,),
+            )
         conn.commit()
         row = conn.execute("SELECT * FROM batches WHERE id=?", (bid,)).fetchone()
         return batch_summary(row)
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+def activate_batch(batch_id: str, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    """把生效指针切到指定已存在批次（旧批核对演示/历史切回场景）。"""
+    conn = connect(db_path)
+    try:
+        row = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+        if row is None:
+            return None
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """INSERT INTO active_pointer (id, batch_id) VALUES (1, ?)
+               ON CONFLICT(id) DO UPDATE SET batch_id = excluded.batch_id""",
+            (batch_id,),
+        )
+        conn.commit()
+        return batch_summary(row)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_batch_by_no(batch_no: str, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    """按批号取批次（含解析数据与留存原文）；不存在返回 None。"""
+    conn = connect(db_path)
+    try:
+        row = conn.execute("SELECT * FROM batches WHERE batch_no=?", (batch_no,)).fetchone()
+        if row is None:
+            return None
+        s = batch_summary(row)
+        s["data"] = json.loads(row["payload_json"])
+        s["raw_json"] = row["raw_json"]
+        return s
     finally:
         conn.close()
 
@@ -166,6 +210,7 @@ def get_active_batch(db_path: Path | str | None = None) -> dict[str, Any] | None
             return None
         summary = batch_summary(row)
         summary["data"] = json.loads(row["payload_json"])
+        summary["raw_json"] = row["raw_json"]
         return summary
     finally:
         conn.close()
@@ -198,6 +243,7 @@ def get_batch(batch_id: str, db_path: Path | str | None = None) -> dict[str, Any
             return None
         s = batch_summary(row)
         s["data"] = json.loads(row["payload_json"])
+        s["raw_json"] = row["raw_json"]
         return s
     finally:
         conn.close()

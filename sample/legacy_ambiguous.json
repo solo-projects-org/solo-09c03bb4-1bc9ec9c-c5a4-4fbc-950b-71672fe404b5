@@ -1,0 +1,45 @@
+{
+  "schema_version": "2.0-legacy-audit-demo",
+  "name": "旧批演示 · 两种材料同名的引用歧义批次（留存原 JSON）",
+  "description": "模拟历史核算批次的留存原文：材料表中 CEM-PO425 与 CEM-PC325 两种材料同名都叫「水泥」。LEG-R1 按名称填「水泥」用量、LEG-R2 用明细行写法引用「水泥」，旧版解析会把用量静默记到材料表中后一种（CEM-PC325）。盘查员在网页取消勾选 LEG-R1/LEG-R2 后，应能继续比较 LEG-R3~LEG-R6。参考配方均用精确编号或顺序数组填写，不引入整批停算。",
+  "materials": [
+    {"id": "CEM-PO425", "name": "水泥", "unit": "kgCO2e/kg", "factor_min": 0.72, "factor_max": 0.95},
+    {"id": "CEM-PC325", "name": "水泥", "unit": "kgCO2e/kg", "factor_min": 0.55, "factor_max": 0.80},
+    {"id": "FA-II", "name": "粉煤灰 II级", "unit": "kgCO2e/kg", "factor_min": 0.02, "factor_max": 0.12},
+    {"id": "SLAG-S95", "name": "矿渣粉 S95", "unit": "kgCO2e/kg", "factor_min": 0.05, "factor_max": 0.20},
+    {"id": "SAND-M", "name": "天然砂（中砂）", "unit": "kgCO2e/kg", "factor_min": 0.004, "factor_max": 0.018},
+    {"id": "GRAVEL-525", "name": "碎石 5-25mm", "unit": "kgCO2e/kg", "factor_min": 0.002, "factor_max": 0.012},
+    {"id": "ADMIX-PCA", "name": "聚羧酸高性能减水剂", "unit": "kgCO2e/kg", "factor_min": 0.80, "factor_max": 1.60},
+    {"id": "WATER", "name": "拌合水", "unit": "kgCO2e/kg", "factor_min": 0.0001, "factor_max": 0.0010}
+  ],
+  "recipes": [
+    {"id": "LEG-R1", "name": "旧台账 C30（按名称填水泥，有歧义）",
+     "usage": {"水泥": 280, "FA-II": 70, "SLAG-S95": 0, "SAND-M": 780, "GRAVEL-525": 1050, "ADMIX-PCA": 5.0, "WATER": 170}},
+    {"id": "LEG-R2", "name": "旧台账 C35（明细行写水泥，有歧义）",
+     "usage": [
+       {"material": "水泥", "quantity": 320},
+       {"material": "FA-II", "quantity": 50},
+       {"material": "SLAG-S95", "quantity": 40},
+       {"material": "SAND-M", "quantity": 680},
+       {"material": "GRAVEL-525", "quantity": 1050},
+       {"material": "ADMIX-PCA", "quantity": 7.0},
+       {"material": "WATER", "quantity": 160}
+     ]},
+    {"id": "LEG-R3", "name": "C25 编号精确填写（无歧义）",
+     "usage": {"CEM-PO425": 240, "CEM-PC325": 0, "FA-II": 70, "SLAG-S95": 0, "SAND-M": 780, "GRAVEL-525": 1050, "ADMIX-PCA": 5.0, "WATER": 170}},
+    {"id": "LEG-R4", "name": "C40 顺序数组填写（按材料表顺序，无歧义）",
+     "usage": [240, 60, 80, 120, 660, 1020, 8.0, 150]},
+    {"id": "LEG-R5", "name": "C30 唯一名称+编号填写（无歧义）",
+     "usage": {"CEM-PC325": 260, "粉煤灰 II级": 60, "矿渣粉 S95": 0, "天然砂（中砂）": 720, "碎石 5-25mm": 1080, "聚羧酸高性能减水剂": 6.0, "拌合水": 160}},
+    {"id": "LEG-R6", "name": "C25 大掺量低碳（全编号填写，无歧义）",
+     "usage": {"CEM-PO425": 200, "CEM-PC325": 20, "FA-II": 100, "SLAG-S95": 20, "SAND-M": 800, "GRAVEL-525": 1040, "ADMIX-PCA": 4.5, "WATER": 175}}
+  ],
+  "references": [
+    {"id": "LEG-REF-A", "name": "A 标段核证参考（精确编号）",
+     "usage": {"CEM-PO425": 300, "CEM-PC325": 0, "FA-II": 80, "SLAG-S95": 0, "SAND-M": 700, "GRAVEL-525": 1100, "ADMIX-PCA": 6.5, "WATER": 160},
+     "certified_min": 250.0, "certified_max": 310.0},
+    {"id": "LEG-REF-B", "name": "B 标段核证参考（顺序数组）",
+     "usage": [260, 80, 100, 80, 680, 1060, 7.2, 155],
+     "certified_min": 285.0, "certified_max": 340.0}
+  ]
+}

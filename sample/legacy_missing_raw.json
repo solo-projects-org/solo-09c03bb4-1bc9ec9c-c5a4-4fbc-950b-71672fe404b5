@@ -1,0 +1,17 @@
+{
+  "name": "旧批归档演示 · 原始 JSON 缺失（仅存归一化载荷）",
+  "description": "模拟更早版本入库、raw_json 未留存的旧批：系统只能看到归一化后的用量向量，无法用原文复核材料引用，按规则整批停算（即使配方本身看起来是数组/编号写法）。",
+  "materials": [
+    {"id": "f1", "name": "因子1", "unit": "kgCO2e/kg", "factor_min": 1.0, "factor_max": 3.0},
+    {"id": "f2", "name": "因子2", "unit": "kgCO2e/kg", "factor_min": 2.0, "factor_max": 4.0}
+  ],
+  "recipes": [
+    {"id": "A", "name": "A(1,0)", "usage": [1, 0]},
+    {"id": "B", "name": "B(0,1)", "usage": [0, 1]},
+    {"id": "C", "name": "C(1,1)", "usage": [1, 1]}
+  ],
+  "references": [
+    {"id": "REF-SUM4", "name": "强制 f1+f2=4", "usage": [1, 1],
+     "certified_min": 4.0, "certified_max": 4.0}
+  ]
+}

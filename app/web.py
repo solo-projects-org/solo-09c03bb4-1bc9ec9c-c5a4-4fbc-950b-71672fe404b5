@@ -6,9 +6,14 @@ API： GET /healthz         健康检查
       GET /api/batches     批次历史（只读）
       GET /api/batches/<id>
       GET /sample.json     内置样例 JSON（也可直接下载）
-      POST /api/upload     上传整批 JSON（application/json 或 multipart 文件）
+      POST /api/upload     上传整批 JSON（application/json 或 multipart 文件）；
+                           新报存在材料引用歧义时 422 ambiguous_references 并回传核对结论
       POST /api/load-sample 把内置样例作为新批次入库并生效
-      POST /api/analyze    对勾选配方逐套求解最小差额
+      POST /api/load-legacy-ambiguous   载入同名材料歧义旧批演示并生效
+      POST /api/load-legacy-missing-raw 载入缺原文旧批演示（整批停算）
+      POST /api/analyze    对勾选配方逐套求解最小差额；
+                           勾选含歧义返回 selection_ambiguous，
+                           参考歧义/缺原文返回 batch_halted（均无差额/复算 JSON）
 """
 
 from __future__ import annotations
@@ -21,8 +26,11 @@ from flask import (Flask, jsonify, render_template, request, send_file,
                    send_from_directory)
 
 from . import db
-from .services import (UploadError, get_active_or_raise, ingest_raw,
-                       load_sample_bytes, run_analysis, sample_path)
+from .reference_audit import get_batch_audit
+from .services import (UploadError, ensure_demo_batches, get_active_or_raise,
+                       ingest_raw, load_legacy_ambiguous_demo,
+                       load_legacy_missing_raw_demo, load_sample_bytes,
+                       run_analysis, sample_path)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -47,6 +55,11 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 bootstrap_seed(db_path=app.config.get("DB_PATH"))
         except Exception as exc:  # 样例缺失/损坏不应阻止应用启动，上传仍可用
             app.logger.warning("自动播种样例失败：%s", exc)
+    if app.config.get("ENSURE_DEMOS", True):
+        try:
+            ensure_demo_batches(db_path=app.config.get("DB_PATH"))
+        except Exception as exc:  # 演示数据缺失不应阻止启动
+            app.logger.warning("旧批核对演示数据归档失败：%s", exc)
 
     # ------------------------------------------------------------------ 页面
     @app.get("/")
@@ -100,7 +113,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         except UploadError as exc:
             return jsonify({"ok": False,
                             "error": {"code": exc.code, "message": exc.message,
-                                       "details": exc.details}}), exc.http_status
+                                      "details": exc.details,
+                                      "audit": exc.audit}}), exc.http_status
         active = db.get_active_batch(app.config.get("DB_PATH"))
         return jsonify({"ok": True, "batch": summary,
                         "active": _active_public(active) if active else None}), 201
@@ -115,10 +129,37 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         except UploadError as exc:
             return jsonify({"ok": False,
                             "error": {"code": exc.code, "message": exc.message,
-                                       "details": exc.details}}), exc.http_status
+                                      "details": exc.details,
+                                      "audit": exc.audit}}), exc.http_status
         active = db.get_active_batch(app.config.get("DB_PATH"))
         return jsonify({"ok": True, "batch": summary,
                         "active": _active_public(active) if active else None}), 201
+
+    @app.post("/api/load-legacy-ambiguous")
+    def api_load_legacy_ambiguous():
+        """载入“两种材料同名”的旧批演示并生效（原文留存，可取消歧义配方恢复核算）。"""
+        try:
+            active = load_legacy_ambiguous_demo(db_path=app.config.get("DB_PATH"))
+        except UploadError as exc:
+            return jsonify({"ok": False,
+                            "error": {"code": exc.code, "message": exc.message,
+                                      "details": exc.details}}), exc.http_status
+        return jsonify({"ok": True, "batch": {"batch_no": active["batch_no"],
+                                              "batch_id": active["batch_id"]},
+                        "active": _active_public(active)}), 201
+
+    @app.post("/api/load-legacy-missing-raw")
+    def api_load_legacy_missing_raw():
+        """载入“旧批缺原文”演示：核对无法进行，整批停算。"""
+        try:
+            active = load_legacy_missing_raw_demo(db_path=app.config.get("DB_PATH"))
+        except UploadError as exc:
+            return jsonify({"ok": False,
+                            "error": {"code": exc.code, "message": exc.message,
+                                      "details": exc.details}}), exc.http_status
+        return jsonify({"ok": True, "batch": {"batch_no": active["batch_no"],
+                                              "batch_id": active["batch_id"]},
+                        "active": _active_public(active)}), 201
 
     @app.post("/api/analyze")
     def api_analyze():
@@ -184,7 +225,7 @@ def _read_upload_bytes() -> tuple[bytes | None, str | None]:
 
 
 def _active_public(active: dict) -> dict:
-    """返回给前端的生效批次：摘要 + 归一化数据。"""
+    """返回给前端的生效批次：摘要 + 归一化数据 + 基于留存原文的引用核对结论。"""
     return {
         "batch_id": active["batch_id"],
         "batch_no": active["batch_no"],
@@ -194,7 +235,9 @@ def _active_public(active: dict) -> dict:
         "n_materials": active["n_materials"],
         "n_recipes": active["n_recipes"],
         "n_references": active["n_references"],
+        "raw_retained": bool(active.get("raw_json")),
         "data": active["data"],
+        "audit": get_batch_audit(active),
     }
 
 

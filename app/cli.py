@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 
 from . import db
-from .services import bootstrap_seed
+from .services import bootstrap_seed, ensure_demo_batches
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -20,6 +20,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"bootstrap: 生效批次 {active['batch_no']} "
                   f"({active['n_recipes']} 套配方, {active['n_materials']} 种材料, "
                   f"{active['n_references']} 条参考) @ {db.DB_PATH}")
+        try:
+            ensured = ensure_demo_batches()
+            for s in ensured:
+                print(f"bootstrap: 已归档旧批核对演示 {s['batch_no']}（不切换生效批次）")
+        except Exception as exc:  # 演示数据失败不影响主样例启动
+            print(f"bootstrap: 旧批演示数据归档跳过：{exc}", file=sys.stderr)
         return 0
     if cmd == "list":
         for b in db.list_batches():

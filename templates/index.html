@@ -32,7 +32,12 @@
       <button class="btn" id="btnLoadSample">载入内置样例</button>
       <a class="btn" href="/sample.json" download="sample.json">下载样例 JSON</a>
       <button class="btn btn-ghost" id="btnHistory">批次历史</button>
-      <span class="toolbar-hint">新数据校验/求解矛盾或保存失败时，自动沿用原生效批次</span>
+      <span class="toolbar-divider" aria-hidden="true"></span>
+      <button class="btn btn-ghost btn-small demo-btn" id="btnLoadLegacyAmb"
+              title="载入内置旧批 LEGACY-AMB-0001：两种材料同名「水泥」，部分配方按名称引用有歧义；取消勾选歧义配方后可恢复核算">🧪 旧批同名歧义演示</button>
+      <button class="btn btn-ghost btn-small demo-btn" id="btnLoadLegacyNoRaw"
+              title="载入内置旧批 LEGACY-NORAW-0001：未留存原始 JSON，按规则整批停算">🧪 旧批缺原文停算演示</button>
+      <span class="toolbar-hint">新报有材料引用歧义会被退回并沿用当前生效批；矛盾或保存失败同理</span>
       <input type="file" id="fileInput" accept=".json,application/json" hidden>
     </div>
     <div class="dropzone" id="dropzone" tabindex="0"
@@ -48,6 +53,16 @@
       </div>
     </details>
     <div id="alertBox" class="alert" hidden role="alert"></div>
+    <div id="rejectAuditPanel" class="reject-audit" hidden></div>
+  </section>
+
+  <!-- 材料引用核对（基于留存原 JSON） -->
+  <section class="card" id="auditCard">
+    <div class="card-head">
+      <h2>材料引用核对 · 用留存的原 JSON 复核</h2>
+      <div class="chips" id="auditChips"></div>
+    </div>
+    <div id="auditPanel" class="audit-panel"></div>
   </section>
 
   <!-- 批次概览 -->
@@ -90,6 +105,7 @@
       </div>
     </div>
     <div id="resultsStatus" class="results-status"></div>
+    <div id="blockPanel" class="block-panel" hidden></div>
     <div class="table-scroll">
       <table class="result-table" id="resultTable" hidden>
         <thead>
@@ -117,9 +133,16 @@
         <code>recipes</code>（最多 80 套合格配方，<code>usage</code> 为每立方米用量）、
         <code>references</code>（参考配方，<code>usage</code> 与核证闭区间
         <code>certified_min/certified_max</code>）。</p>
-        <p><code>usage</code> 支持三种写法：① 与 materials 同序的数值数组；
-        ② <code>{"水泥": 320, "砂": 700}</code> 的材料键映射（键可用 id 或名称）；
-        ③ <code>[{"material":"cement","quantity":320}]</code> 明细数组。</p>
+        <p><code>usage</code> 支持三种写法：① 与 materials 同序的数值数组（<b>按材料表顺序逐位识别</b>，
+        同名材料也不会混淆）；② <code>{"水泥": 320, "砂": 700}</code> 的材料键映射
+        （<b>精确编号 id 优先</b>，其次名称；若两种材料同名，按名称的引用即为歧义）；
+        ③ <code>[{"material":"cement","quantity":320}]</code> 明细数组（兼容写法同样必须唯一匹配）。</p>
+        <p><b>同名材料与引用核对：</b>系统用批次留存的原 JSON 复核每条材料引用，列出有歧义的配方、
+        原引用与候选材料编号。勾选集合中仍有歧义配方时，本次不给出差额和复算 JSON；
+        取消勾选歧义配方后即恢复同批其余配方的核算。参考配方约束整批共用因子，
+        任一条参考引用有歧义、或旧批缺少留存原文时，整批停算。
+        新上传的 JSON 若存在引用歧义会被直接退回，当前生效批次保持不变。
+        可用工具栏的“🧪 旧批同名歧义演示 / 🧪 旧批缺原文停算演示”在网页上走查完整流程。</p>
         <p>计算模型：总排放 E(f)=Σ 用量×因子；可行因子须同时满足各材料区间与全部参考配方核证区间；
         对每套勾选配方 i 求 min δ，约束 δ ≥ E_i(f)−E_j(f)（所有勾选配方 j）。
         δ=0 表示该配方可在某组可行因子下达到入选最低排放（允许并列）。</p>

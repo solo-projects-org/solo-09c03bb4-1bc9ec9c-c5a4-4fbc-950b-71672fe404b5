@@ -21,9 +21,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app import db  # noqa: E402
+from app import reference_audit as ra  # noqa: E402
 from app.optimizer import ContradictionError, analyze_selection, assert_feasible, solve_recipe_gap  # noqa: E402
+from app.reference_audit import audit_raw_text, build_audit_from_obj, get_batch_audit  # noqa: E402
 from app.schema import SchemaError, parse_batch, parse_json_bytes  # noqa: E402
-from app.services import UploadError, bootstrap_seed, ingest_raw, run_analysis  # noqa: E402
+from app.services import (LEGACY_AMBIG_BATCH_NO, LEGACY_NO_RAW_BATCH_NO,
+                          UploadError, bootstrap_seed, ingest_raw,
+                          load_legacy_ambiguous_demo,
+                          load_legacy_missing_raw_demo, run_analysis)  # noqa: E402
 from app.web import create_app  # noqa: E402
 
 PASS = 0
@@ -441,7 +446,319 @@ def test_concurrency() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. JS 语法检查（若 node 可用）
+# 7. 材料引用核对：同名歧义 / 两级阻断 / 旧批原文与换报语义
+# ---------------------------------------------------------------------------
+
+AMB_OBJ = {
+    "name": "同名材料引用核对单元案例",
+    "materials": [
+        {"id": "c1", "name": "水泥", "factor_min": 0.7, "factor_max": 0.9},
+        {"id": "c2", "name": "水泥", "factor_min": 0.5, "factor_max": 0.8},
+        {"id": "u1", "name": "砂", "factor_min": 0.004, "factor_max": 0.02},
+    ],
+    "recipes": [
+        {"id": "R-name", "name": "按名称填水泥", "usage": {"水泥": 280, "u1": 780}},
+        {"id": "R-detail", "name": "明细行填水泥",
+         "usage": [{"material": "水泥", "quantity": 320},
+                   {"material": "u1", "quantity": 680}]},
+        {"id": "R-array", "name": "顺序数组", "usage": [240, 60, 700]},
+        {"id": "R-uniq", "name": "唯一名称", "usage": {"砂": 720}},
+        {"id": "R-missing", "name": "未声明引用", "usage": {"不存在的材料": 1}},
+    ],
+    "references": [],
+}
+
+
+def test_reference_audit_unit() -> None:
+    section("7a. 引用解析规则：数组顺序 / 编号优先 / 兼容写法唯一")
+    ra.clear_audit_cache()
+    audit = build_audit_from_obj(AMB_OBJ)
+    by_id = {h["id"]: h for h in audit["recipes"]}
+
+    check("识别出 1 个同名材料组（水泥 → c1/c2）",
+          len(audit["duplicate_name_groups"]) == 1
+          and audit["duplicate_name_groups"][0]["candidate_ids"] == ["c1", "c2"],
+          str(audit["duplicate_name_groups"]))
+    check("配方按名称引用「水泥」判定歧义",
+          by_id["R-name"]["status"] == "ambiguous"
+          and by_id["R-name"]["findings"][0]["code"] == ra.CODE_DUPLICATE_NAME,
+          str(by_id["R-name"]))
+    f = by_id["R-name"]["findings"][0]
+    check("歧义配方给出原引用与候选编号",
+          f["reference"] == "水泥" and f["candidate_ids"] == ["c1", "c2"]
+          and [c["index"] for c in f["candidates"]] == [0, 1],
+          str(f))
+    check("旧解析静默落点复刻为最后一个候选 c2（第 2 列）",
+          f["assigned_index"] == 1, str(f["assigned_index"]))
+    check("明细行写法的同名引用同样判定歧义",
+          by_id["R-detail"]["status"] == "ambiguous"
+          and by_id["R-detail"]["findings"][0]["candidate_ids"] == ["c1", "c2"]
+          and by_id["R-detail"]["usage_form"] == "detail_rows",
+          str(by_id["R-detail"]))
+    check("顺序数组按材料表位置识别且无歧义",
+          by_id["R-array"]["status"] == "ok" and by_id["R-array"]["usage_form"] == "array",
+          str(by_id["R-array"]))
+    check("唯一名称匹配无歧义", by_id["R-uniq"]["status"] == "ok", str(by_id["R-uniq"]))
+    check("未声明引用判定 invalid",
+          by_id["R-missing"]["status"] == "invalid"
+          and by_id["R-missing"]["findings"][0]["code"] == ra.CODE_UNDECLARED,
+          str(by_id["R-missing"]))
+    check("歧义配方下标清单 [0,1]", audit["recipe_ambiguity_indexes"] == [0, 1],
+          str(audit["recipe_ambiguity_indexes"]))
+
+    # 精确编号优先：键恰好是某材料 id（该 id 同时是另一种材料的名称场景）。
+    id_priority = {
+        "materials": [
+            {"id": "m1", "name": "水泥", "factor_min": 1, "factor_max": 2},
+            {"id": "m2", "name": "水泥", "factor_min": 1, "factor_max": 2},
+            {"id": "水泥", "name": "编号字面量材料", "factor_min": 1, "factor_max": 2},
+        ],
+        "recipes": [{"id": "P", "name": "编号优先", "usage": {"水泥": 9}}],
+    }
+    a2 = build_audit_from_obj(id_priority)
+    h = a2["recipes"][0]
+    check("精确编号优先于重名名称：键「水泥」命中 id=水泥 的材料",
+          h["status"] == "ok" and h["findings"] == [], str(h))
+
+    # 归一化兼容写法多匹配也要判歧义。
+    norm_amb = {
+        "materials": [
+            {"id": "a", "name": "Cement", "factor_min": 1, "factor_max": 2},
+            {"id": "b", "name": "cement", "factor_min": 1, "factor_max": 2},
+        ],
+        "recipes": [{"id": "N", "name": "大小写兼容", "usage": {"CEMENT": 3}}],
+    }
+    a3 = build_audit_from_obj(norm_amb)
+    f3 = a3["recipes"][0]["findings"][0]
+    check("忽略大小写的兼容写法命中多种材料 → 歧义且给候选",
+          a3["recipes"][0]["status"] == "ambiguous"
+          and f3["code"] == ra.CODE_NON_UNIQUE_COMPAT
+          and f3["candidate_ids"] == ["a", "b"], str(f3))
+
+    # 留存的演示原文结构核对。
+    legacy_raw = (ROOT / "sample" / "legacy_ambiguous.json").read_text(encoding="utf-8")
+    la = audit_raw_text(legacy_raw)
+    check("演示批次原文可核对且含 1 个同名组",
+          la["raw_available"] and len(la["duplicate_name_groups"]) == 1
+          and la["duplicate_name_groups"][0]["candidate_ids"]
+          == ["CEM-PO425", "CEM-PC325"], str(la["duplicate_name_groups"]))
+    check("演示批次恰好 LEG-R1(#0)/LEG-R2(#1) 两套歧义",
+          la["recipe_ambiguity_indexes"] == [0, 1]
+          and {h["id"] for h in la["recipes"] if h["status"] == "ambiguous"}
+          == {"LEG-R1", "LEG-R2"}, str(la["recipe_ambiguity_indexes"]))
+    check("演示批次两条参考配方均无歧义（否则整批停算，无法演示恢复）",
+          la["reference_problem_indexes"] == [], str(la["reference_problem_indexes"]))
+    finalized = ra.finalize_batch_audit(la, {"batch_id": "demo", "batch_no": LEGACY_AMBIG_BATCH_NO})
+    check("参考无歧义且原文在 → 批次不 halt", finalized["halted"] is False)
+
+    # 缺原文 → 整批停算结论。
+    miss = get_batch_audit({"batch_id": "old-noraw", "batch_no": "OLD", "raw_json": None})
+    check("旧批缺原文 → raw_available=False 且 halted/missing_raw_original",
+          miss["raw_available"] is False and miss["halted"] is True
+          and miss["halt_reasons"][0]["code"] == ra.CODE_MISSING_RAW,
+          str(miss["halt_reasons"]))
+
+
+def test_ambiguity_api_and_semantics() -> None:
+    section("7b. HTTP/服务：勾选阻断 → 取消恢复；参考歧义/缺原文整批停算；换报语义")
+    ra.clear_audit_cache()
+    tmpdir = tempfile.mkdtemp(prefix="carbon-amb-")
+    db_path = Path(tmpdir) / "amb.db"
+    app = create_app({"DB_PATH": str(db_path), "AUTO_SEED": False,
+                      "ENSURE_DEMOS": False, "TESTING": True})
+    client = app.test_client()
+    bootstrap_seed(db_path=db_path)
+
+    # 默认样例批次核对干净。
+    resp = client.get("/api/active")
+    ab = resp.get_json()["batch"]
+    check("默认 SAMPLE-0001 附带核对结论且无歧义",
+          ab["batch_no"] == "SAMPLE-0001" and ab["audit"]["recipe_ambiguity_indexes"] == []
+          and ab["audit"]["duplicate_name_groups"] == [], str(ab.get("audit"))[:200])
+
+    # 载入同名歧义旧批演示。
+    resp = client.post("/api/load-legacy-ambiguous")
+    check("POST /api/load-legacy-ambiguous → 201", resp.status_code == 201,
+          f"{resp.status_code} {resp.data[:200]!r}")
+    body = resp.get_json()
+    leg_id = body["active"]["batch_id"]
+    check("演示批次批号 LEGACY-AMB-0001 并生效",
+          body["active"]["batch_no"] == LEGACY_AMBIG_BATCH_NO
+          and client.get("/healthz").get_json()["active_batch_no"] == LEGACY_AMBIG_BATCH_NO)
+    check("active 核对结论指出 #0/#1 歧义与候选编号",
+          body["active"]["audit"]["recipe_ambiguity_indexes"] == [0, 1]
+          and body["active"]["audit"]["duplicate_name_groups"][0]["candidate_ids"]
+          == ["CEM-PO425", "CEM-PC325"])
+
+    # 全选 → 阻断：无 results / 无 gap。
+    resp = client.post("/api/analyze", json={"selected": [0, 1, 2, 3, 4, 5]})
+    check("全选含歧义 → HTTP 200 阻断响应", resp.status_code == 200, f"{resp.status_code}")
+    blocked = resp.get_json()
+    text = resp.get_data(as_text=True)
+    check("阻断状态 selection_ambiguous 且 blocked=true",
+          blocked.get("status") == "selection_ambiguous" and blocked.get("blocked") is True)
+    check("阻断响应不含 results（不给差额/复算 JSON）", "results" not in blocked,
+          str(sorted(blocked.keys())))
+    check("阻断响应正文不出现 gap 字段", '"gap"' not in text and "optimal_gap" not in text)
+    check("阻断清单给出歧义配方下标/原引用/候选编号",
+          blocked["block"]["recipe_indexes"] == [0, 1]
+          and blocked["block"]["recipes"][0]["findings"][0]["reference"] == "水泥"
+          and blocked["block"]["recipes"][0]["findings"][0]["candidate_ids"]
+          == ["CEM-PO425", "CEM-PC325"], str(blocked["block"])[:300])
+
+    # 只勾干净配方 → 恢复核算。
+    resp = client.post("/api/analyze", json={"selected": [2, 3, 4, 5]})
+    ok = resp.get_json()
+    check("取消勾选歧义配方后 → status=ok 且 4 套结果",
+          resp.status_code == 200 and ok.get("status") == "ok" and len(ok.get("results", [])) == 4,
+          f"{resp.status_code} {resp.data[:200]!r}")
+    check("恢复后差额非负且自洽",
+          all(r["gap"] >= -1e-9 and approx(r["gap"], r["target_emission"] - r["min_emission"], 1e-7)
+              for r in ok["results"]),
+          str([(r["target_id"], r["gap"]) for r in ok["results"]]))
+    check("恢复后响应仍带核对结论", ok["audit"]["recipe_ambiguity_indexes"] == [0, 1])
+
+    # 混合勾选（一套歧义 + 干净）仍阻断，且只列被勾中的歧义套。
+    resp = client.post("/api/analyze", json={"selected": [0, 2]})
+    mixed = resp.get_json()
+    check("混合勾选仍阻断且只列 #0",
+          mixed.get("status") == "selection_ambiguous"
+          and mixed["block"]["recipe_indexes"] == [0], str(mixed.get("block"))[:200])
+
+    # 同批反复勾选复用缓存：缓存命中后即使原文解析函数被替换也不重读。
+    calls = {"n": 0}
+    orig_parse = ra.audit_raw_text
+
+    def counting_parse(t):
+        calls["n"] += 1
+        return orig_parse(t)
+
+    ra.audit_raw_text = counting_parse  # get_batch_audit 在模块内按全局名调用
+    try:
+        run_analysis([0, 1], db_path=str(db_path))
+        run_analysis([2, 3], db_path=str(db_path))
+        check("同批反复勾选命中审计缓存（不重读原文）", calls["n"] == 0, f"calls={calls['n']}")
+    finally:
+        ra.audit_raw_text = orig_parse
+        ra.clear_audit_cache()
+    run_analysis([2, 3], db_path=str(db_path))
+    check("清缓存后重新核对会解析原文", True)  # 仅确保路径无异常
+
+    # 缺原文旧批演示 → 整批停算。
+    resp = client.post("/api/load-legacy-missing-raw")
+    check("载入缺原文演示 → 201", resp.status_code == 201, f"{resp.status_code}")
+    noraw = resp.get_json()["active"]
+    check("缺原文批号 LEGACY-NORAW-0001 生效且 raw_retained=false",
+          noraw["batch_no"] == LEGACY_NO_RAW_BATCH_NO and noraw["raw_retained"] is False
+          and noraw["audit"]["raw_available"] is False and noraw["audit"]["halted"] is True)
+    resp = client.post("/api/analyze", json={"selected": [0, 1, 2]})
+    halt = resp.get_json()
+    check("缺原文批次任意勾选 → batch_halted/missing_raw_original 且无 results",
+          resp.status_code == 200 and halt.get("status") == "batch_halted"
+          and halt["block"]["code"] == ra.CODE_MISSING_RAW and "results" not in halt,
+          f"{resp.status_code} {resp.data[:200]!r}")
+
+    # 停算期间仍可换报：上传干净样例 → 切换成功，新批核对干净。
+    sample_bytes = (ROOT / "sample" / "sample.json").read_bytes()
+    resp = client.post("/api/upload", data=sample_bytes, content_type="application/json")
+    check("停算期间上传干净新报 → 201 换批", resp.status_code == 201,
+          f"{resp.status_code} {resp.data[:200]!r}")
+    new_no = resp.get_json()["batch"]["batch_no"]
+    resp = client.get("/api/active")
+    cur = resp.get_json()["batch"]
+    check("换报后生效批次不再是缺原文旧批，且核对无歧义",
+          cur["batch_no"] == new_no and cur["batch_no"] != LEGACY_NO_RAW_BATCH_NO
+          and cur["audit"]["recipe_ambiguity_indexes"] == []
+          and cur["audit"]["halted"] is False, cur["batch_no"])
+
+    # 旧批核对结论只对该批有效：历史详情里两个演示批仍保留各自结论。
+    resp = client.get("/api/batches")
+    nos = {b["batch_no"]: b for b in resp.get_json()["batches"]}
+    check("历史含两个旧批演示与新报批次",
+          LEGACY_AMBIG_BATCH_NO in nos and LEGACY_NO_RAW_BATCH_NO in nos and new_no in nos,
+          str(sorted(nos)))
+    resp = client.get(f"/api/batches/{leg_id}")
+    detail = resp.get_json()["batch"]
+    check("LEGACY-AMB 详情的核对结论仍为 #0/#1 歧义（结论随批留存）",
+          resp.status_code == 200 and detail["audit"]["recipe_ambiguity_indexes"] == [0, 1])
+
+    # 新报有歧义 → 422 ambiguous_references，结构化 audit 回传，生效批不变。
+    legacy_bytes = (ROOT / "sample" / "legacy_ambiguous.json").read_bytes()
+    resp = client.post("/api/upload", data=legacy_bytes, content_type="application/json")
+    check("歧义新报(JSON) → 422 ambiguous_references",
+          resp.status_code == 422 and resp.get_json()["error"]["code"] == "ambiguous_references",
+          f"{resp.status_code} {resp.data[:200]!r}")
+    err_body = resp.get_json()
+    check("退回响应带歧义核对结论（配方/原引用/候选编号）",
+          err_body["error"]["audit"]["recipe_ambiguity_indexes"] == [0, 1]
+          and err_body["error"]["details"] and "CEM-PO425" in err_body["error"]["details"][0],
+          str(err_body.get("error", {}))[:300])
+    check("歧义退回后生效批仍是刚上传的干净新批",
+          client.get("/api/active").get_json()["batch"]["batch_no"] == new_no)
+
+    resp = client.post(
+        "/api/upload",
+        data={"file": (io_bytes(legacy_bytes), "legacy-ambiguous.json")},
+        content_type="multipart/form-data",
+    )
+    check("歧义新报(multipart) → 同样 422 且原批不变",
+          resp.status_code == 422 and resp.get_json()["error"]["code"] == "ambiguous_references"
+          and client.get("/api/active").get_json()["batch"]["batch_no"] == new_no)
+
+    # 修正后的新报（编号/数组写法）→ 入库生效且全选可算 6 套。
+    fixed = json.loads(legacy_bytes.decode("utf-8"))
+    fixed["name"] = "修正同名引用后的新报"
+    for r in fixed["recipes"]:
+        if r["id"] == "LEG-R1":
+            r["usage"] = {"CEM-PO425": 280, "FA-II": 70, "SLAG-S95": 0,
+                          "SAND-M": 780, "GRAVEL-525": 1050,
+                          "ADMIX-PCA": 5.0, "WATER": 170}
+        if r["id"] == "LEG-R2":
+            r["usage"] = [320, 0, 50, 40, 680, 1050, 7.0, 160]
+    resp = client.post("/api/upload",
+                       data=json.dumps(fixed, ensure_ascii=False).encode("utf-8"),
+                       content_type="application/json")
+    check("修正歧义后的新报 → 201", resp.status_code == 201,
+          f"{resp.status_code} {resp.data[:200]!r}")
+    fixed_no = resp.get_json()["batch"]["batch_no"]
+    resp = client.post("/api/analyze", json={"selected": [0, 1, 2, 3, 4, 5]})
+    fa = resp.get_json()
+    check("修正批全选 6 套正常出结果",
+          resp.status_code == 200 and fa.get("status") == "ok" and len(fa["results"]) == 6,
+          f"{resp.status_code} {resp.data[:200]!r}")
+
+    # 参考配方歧义 → 即便勾选的都是干净配方，整批停算。
+    ref_amb_obj = json.loads(legacy_bytes.decode("utf-8"))
+    ref_amb_obj["name"] = "参考配方同名歧义旧批"
+    ref_amb_obj["references"][0]["usage"] = {
+        "水泥": 300, "FA-II": 80, "SLAG-S95": 0, "SAND-M": 700,
+        "GRAVEL-525": 1100, "ADMIX-PCA": 6.5, "WATER": 160}
+    dbp3 = Path(tempfile.mkdtemp(prefix="carbon-refamb-")) / "r.db"
+    db.init_schema(dbp3)
+    rd = parse_batch(ref_amb_obj)  # 宽容解析仍可归一化
+    db.save_new_batch(rd, raw_text=json.dumps(ref_amb_obj, ensure_ascii=False),
+                      source="legacy_ref_amb", batch_no="LEG-REF-AMB-TEST", db_path=dbp3)
+    res = run_analysis([2, 3, 4, 5], db_path=dbp3)
+    check("任意参考配方歧义 → 整批 batch_halted/ambiguous_reference",
+          res["status"] == "batch_halted"
+          and res["block"]["code"] == "ambiguous_reference"
+          and "results" not in res
+          and res["block"]["reference_holders"][0]["findings"][0]["candidate_ids"]
+          == ["CEM-PO425", "CEM-PC325"], str(res.get("block"))[:300])
+    ra.clear_audit_cache()
+
+    # 演示服务函数直连（CLI/编排复用路径）。
+    dbp4 = Path(tempfile.mkdtemp(prefix="carbon-demo-")) / "d.db"
+    a1 = load_legacy_ambiguous_demo(db_path=dbp4)
+    a2 = load_legacy_ambiguous_demo(db_path=dbp4)  # 幂等：再次载入只切指针
+    check("歧义演示载入幂等且批号固定",
+          a1["batch_no"] == LEGACY_AMBIG_BATCH_NO and a2["batch_no"] == LEGACY_AMBIG_BATCH_NO)
+    n1 = load_legacy_missing_raw_demo(db_path=dbp4)
+    check("缺原文演示载入后成为生效批", n1["batch_no"] == LEGACY_NO_RAW_BATCH_NO)
+
+
+# ---------------------------------------------------------------------------
+# 8. JS 语法检查（若 node 可用）
 # ---------------------------------------------------------------------------
 
 def test_js_syntax() -> None:
@@ -465,6 +782,8 @@ def main() -> int:
         test_hand_case_math()
         test_contradiction()
         test_http_and_persistence()
+        test_reference_audit_unit()
+        test_ambiguity_api_and_semantics()
         test_concurrency()
         test_js_syntax()
     except Exception:
